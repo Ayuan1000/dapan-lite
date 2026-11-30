@@ -3,5 +3,7 @@ node_modules
 .build/*
 !.build/scope-cache.json
 !.build/amount-cache.json
+!.build/fund-cache.json
+!.build/zt-cache.json
 *.log
 .DS_Store

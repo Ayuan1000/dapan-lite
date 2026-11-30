@@ -62,6 +62,32 @@ async function membersRetry(bk, tries) {
   }
   return [];
 }
+/* 东财历史涨停池会对同一日期抖动（同一票有时消失、有时炸板数变 0）。
+   对已抓取过的日期做缓存，并按"更保守的分歧记录"合并，防止已分歧票被误放行。 */
+function divScore(x) {
+  const late = fnum(x.lbt) > 113000 && fnum(x.lbt) < 240000 ? 100 : 0;
+  const highHs = fnum(x.hs) >= 15 ? 50 : 0;
+  return fnum(x.zbc) * 10 + highHs + late;
+}
+async function ztPoolMerged(date) {
+  let live = [];
+  try { live = await ztPool(date); } catch (e) { live = []; }
+  let cache = {};
+  try { cache = JSON.parse(fs.readFileSync(ZT_CACHE, 'utf8')) || {}; } catch (e) { cache = {}; }
+  const prior = cache[date] || [];
+  // 本轮接口整段失败时保留上次抓到的完整池，不能用空数组覆盖历史。
+  if (!live.length && prior.length) return prior;
+  const byCode = {};
+  prior.concat(live).forEach(x => {
+    if (!x || !x.c) return;
+    const prev = byCode[x.c];
+    if (!prev || divScore(x) > divScore(prev)) byCode[x.c] = x;
+  });
+  cache[date] = Object.keys(byCode).map(k => byCode[k]);
+  try { fs.writeFileSync(ZT_CACHE, JSON.stringify(cache)); } catch (e) { /* 忽略 */ }
+  return cache[date];
+}
+
 const SCOPE_CACHE = path.resolve(__dirname, '..', '.build', 'scope-cache.json');
 async function buildScopeGroups() {
   // 1) 翻页取全部概念板块名
@@ -107,7 +133,45 @@ async function buildScopeGroups() {
   return { groups, names: finalNames, boards };
 }
 
+/* 资金维度：全市场概念板块按成交额排序，用题材族内最大成分板块的名次做代理；
+   同时聚合族内成交额与主力净流入，供主线六步判定使用。 */
+async function buildBoardFundRank(boards, date) {
+  const num = x => { const n = +x; return Number.isFinite(n) ? n : 0; };
+  const all = [];
+  for (let pn = 1; pn <= 8; pn++) {
+    const d = await jgetRetry(`https://push2.eastmoney.com/api/qt/clist/get?pn=${pn}&pz=100&po=1&np=1&fltt=2&invt=2&fid=f6&fs=m:90+t:3&fields=f12,f14,f3,f6,f62`);
+    const diff = (d.data && d.data.diff) || [];
+    all.push(...diff);
+    if (diff.length < 100) break;
+  }
+  const ranked = all.slice().sort((a, b) => num(b.f6) - num(a.f6));
+  const rank = {}, meta = {};
+  Object.entries(boards || {}).forEach(([name, list]) => {
+    const codes = new Set((list || []).map(b => b.code));
+    const bs = all.filter(b => codes.has(b.f12));
+    const amount = bs.reduce((a, b) => a + num(b.f6), 0);
+    const inflow = bs.reduce((a, b) => a + num(b.f62), 0);
+    const topAmt = bs.reduce((m, b) => Math.max(m, num(b.f6)), 0);
+    const pos = all.length ? 1 + ranked.filter(b => num(b.f6) > topAmt).length : 0;
+    rank[name] = { rank: pos, amount, inflow, boards: bs.length, total: all.length };
+    meta[name] = pos + '/' + all.length + '板块';
+  });
+  if (!all.length) {
+    try {
+      const cached = JSON.parse(fs.readFileSync(FUND_CACHE, 'utf8'));
+      if (cached && cached.date === date && cached.rank && Object.keys(cached.rank).length) {
+        return Object.assign({}, cached, { cached: true });
+      }
+    } catch (e) { /* 无资金缓存 */ }
+  } else {
+    try { fs.writeFileSync(FUND_CACHE, JSON.stringify({ date, rank, meta })); } catch (e) { /* 忽略 */ }
+  }
+  return { rank, meta };
+}
+
 const AMOUNT_CACHE = path.resolve(__dirname, '..', '.build', 'amount-cache.json');
+const FUND_CACHE = path.resolve(__dirname, '..', '.build', 'fund-cache.json');
+const ZT_CACHE = path.resolve(__dirname, '..', '.build', 'zt-cache.json');
 const fnum = x => { const n = +x; return Number.isFinite(n) ? n : 0; };
 const kdate = d => {
   const s = String(d || '');
@@ -116,9 +180,19 @@ const kdate = d => {
 
 /* 主线第③条：概念板块成交额持续放大。对每个题材族取成分最多的前 8 个概念板块，
    用板块日 K 的 f57（成交额）按日期对齐累加，要求今日 > 昨日*1.05 且昨日 >= 前日*0.8。 */
-async function buildBoardAmountTrend(boards, date) {
+async function buildBoardAmountTrend(boards, date, currentRank) {
   const target = kdate(date), trend = {}, meta = {};
   const pairs = Object.entries(boards || {});
+  /* 缓存必须带 source 且日期可对齐：
+     - 同日重跑：直接复用本日已确认的三日趋势，避免把"今日"写成"昨日"；
+     - 跨日重跑：只用上一交易日缓存的 [昨日, 前日]，再拼当日板块榜成交额。
+     旧版无 source 的历史缓存一律忽略。 */
+  let cached = null;
+  try { cached = JSON.parse(fs.readFileSync(AMOUNT_CACHE, 'utf8')); } catch (e) { /* 无缓存 */ }
+  const usable = c => c && c.trend && (c.source === 'kline' || c.source === 'mixed');
+  const sameDay = usable(cached) && cached.date === date ? cached : null;
+  const prevDay = usable(cached) && cached.date === prevWd(date, 1) ? cached : null;
+  let freshCount = 0;
   await Promise.all(pairs.map(async ([name, list]) => {
     const picks = (list || []).slice().sort((a, b) => b.count - a.count).slice(0, 8);
     const rows = await Promise.all(picks.map(async b => {
@@ -133,22 +207,27 @@ async function buildBoardAmountTrend(boards, date) {
     if (ok.length) {
       trend[name] = [0, 1, 2].map(i => ok.reduce((a, r) => a + r[i], 0));
       meta[name] = ok.length + '/' + picks.length + '板块';
-    } else {
-      meta[name] = '0/' + picks.length + '板块(量能缺失)';
+      freshCount++;
+      return;
     }
+    if (sameDay && sameDay.trend[name]) {
+      trend[name] = sameDay.trend[name];
+      meta[name] = (sameDay.meta && sameDay.meta[name]) || '当日缓存';
+      return;
+    }
+    const todayAmt = currentRank && currentRank[name] && currentRank[name].amount;
+    if (todayAmt && prevDay && prevDay.trend[name]) {
+      trend[name] = [todayAmt, fnum(prevDay.trend[name][0]), fnum(prevDay.trend[name][1])];
+      meta[name] = '当日板块榜 + 上一交易日缓存';
+      return;
+    }
+    meta[name] = '0/' + picks.length + '板块(量能缺失，改用涨停额代理)';
   }));
-  // 同日量能缓存：东财 K 线整段限流时不退回"涨停额代理"冒充板块成交额。
-  try {
-    const cached = JSON.parse(fs.readFileSync(AMOUNT_CACHE, 'utf8'));
-    if (cached && cached.date === date) {
-      Object.keys(cached.trend || {}).forEach(k => {
-        if (!trend[k]) trend[k] = cached.trend[k];
-        if (!meta[k] || /量能缺失/.test(meta[k])) meta[k] = (cached.meta && cached.meta[k]) || 'cache';
-      });
-    }
-  } catch (e) { /* 无缓存则按本次结果 */ }
-  if (Object.keys(trend).length) {
-    try { fs.writeFileSync(AMOUNT_CACHE, JSON.stringify({ date, trend, meta })); } catch (e) { /* 忽略 */ }
+  // 只有本轮真实拿到板块 K 线才刷新缓存，避免回退值污染下一交易日。
+  if (freshCount) {
+    try {
+      fs.writeFileSync(AMOUNT_CACHE, JSON.stringify({ date, source: 'kline', trend, meta }));
+    } catch (e) { /* 忽略 */ }
   }
   return { trend, meta };
 }
@@ -281,8 +360,9 @@ async function applyTushareRisk(snap) {
   /* 龙空龙选股：额外抓最近 3 个交易日涨停池，按「出身→地位→买点」三要素选总龙头。
      这是预选池唯一权威结果；旧的 cand/watch 仅保留为数据兜底，不再参与展示。 */
   try {
-    const dates = [date, prevWd(date, 1), prevWd(date, 2), prevWd(date, 3)];
-    const pools = await Promise.all(dates.map(d => ztPool(d).catch(() => [])));
+    // 连板最多 6 天：回溯 5 个前序交易日，才能完整判断本轮是否已有首次分歧。
+    const dates = [0, 1, 2, 3, 4, 5].map(b => prevWd(date, b));
+    const pools = await Promise.all(dates.map(d => ztPoolMerged(d)));
     const scope = await buildScopeGroups();
     // 把题材归属打到每只涨停票上（第一族）；同时保留行业名做兜底
     pools.forEach(pool => pool.forEach(x => {
@@ -291,18 +371,21 @@ async function applyTushareRisk(snap) {
       x.theme = theme;
       x.hybk = x.hybk || '其他';
     }));
-    const amount = await buildBoardAmountTrend(scope.boards, date);
-    const baseOpts = { scopeGroups: scope.groups, topN: TOP_N, amountTrend: amount.trend };
-    const first = buildDragonPool(pools, baseOpts);
-    // 第一遍先找出池②候选，再用日 K 精确校验「超预期高开」，第二遍出最终结果
-    const gapMap = await buildGapMap(first.pool2, date, 0.02);
-    best.dragon = buildDragonPool(pools, Object.assign({}, baseOpts, { gapMap, minGap: 0.02 }));
+    const fund = await buildBoardFundRank(scope.boards, date);
+    const amount = await buildBoardAmountTrend(scope.boards, date, fund.rank);
+    const baseOpts = { scopeGroups: scope.groups, topN: TOP_N,
+      amountTrend: amount.trend, fundRank: fund.rank };
+    best.dragon = buildDragonPool(pools, baseOpts);
     best.dragon.boardAmount = amount.meta;
+    best.dragon.fundRank = fund.meta;
     best.dragon.topicGroups = scope.names;
+    const cls = best.dragon.classification || (best.dragon.ok ? 'main' : 'chaos');
     console.log('龙空龙：', JSON.stringify(best.dragon.funnel),
-      '达标主线Top' + TOP_N, (best.dragon.mains || []).map(m => m.name + '(' + m.stocks + ')').join('/') || '无',
+      '分类', cls,
+      '主线Top' + TOP_N, (best.dragon.mains || []).filter(m => m.status === 'main').map(m => m.name + '(' + m.stocks + ')').join('/') || '无',
       '题材族', scope.names.join(' ') || '无',
       '量能', JSON.stringify(amount.meta),
+      '资金排名', JSON.stringify(fund.meta),
       '买点', best.dragon.leaders.map(x => x.name + '/' + x.type + '@' + x.main).join(',') || '无');
   } catch (e) {
     console.log('龙空龙选股失败:', e && e.message);
