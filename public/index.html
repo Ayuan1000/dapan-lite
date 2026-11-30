@@ -1572,7 +1572,8 @@ function renderDragon(box,r,rl){
     ?'<div class="dg-none">'+esc(D.why||'今日无合格主线，空仓等待')+'</div>'
     :mains.map((x,i)=>'<div class="dg-main'+(i?' sub':'')+'">'+(mains.length>1?'主线'+(i+1)+' ':'主线 ')
       +'<b>'+esc(x.name)+'</b>'
-      +' · 梯队：'+x.top+'板高标 / '+(x.second||0)+'只二板 / '+x.first+'只首板'+(x.zhongjun?' / 有中军':'')
+      +' · 梯队：'+x.top+'板高标 / '+(x.second||0)+'只二板 / '+x.first+'只首板'
+      +' · 中军：'+((x.zhongjunStock&&x.zhongjunStock.name)||(x.zhongjun?'有':'无'))
       +' · 近3日涨停 '+(x.counts||[]).join('/')+' 只（连续'+(x.countStreak||0)+'天≥5）'
       +' · 量能'+(x.amountUp?'放大':'未放大')+(x.resilient?' · 分歧可修复':'')
       +' <span class="tg y">催化需人工确认</span>'
@@ -1621,6 +1622,8 @@ function renderDragon(box,r,rl){
       +'<div class="dg-h"><span class="bd">'+x.boards+'板</span><b>'+esc(x.name)+'</b><span class="cd">'+x.code+'</span>'
       +(x.main?'<span class="dg-topic">'+esc(x.main)+'</span>':'')
       +(x.type==='accel'&&op>0&&prev>0?'<span class="tg y">高开 '+(gap*100).toFixed(1)+'%</span>':'')
+      +(x.leadership?'<span class="tg g">带动 '+x.followers+' 只</span>':'')
+      +(x.recognized?'<span class="tg g">认可通过</span>':'')
       +'<span class="px">'+priceOf(x)+'</span><span class="st">'+tag+'</span></div>'
       +'<div class="dg-buy"><span>'+esc(x.title)+'</span> · '+(isBuyDay?esc(x.entry):'下一交易日确认')+'</div>'
       +'<div class="dg-why">'+esc(x.why)+'</div>'
@@ -1642,7 +1645,7 @@ function renderDragon(box,r,rl){
     +'<div class="pre-gate">'+gateTxt+(r.generatedAtBJ?'<span class="gen">'+r.generatedAtBJ+' 生成</span>':'')+rl+'</div>'
     +funnel+mainHtml+cards
     +(removed?'<div class="dg-cut"><div class="dh">淘汰（只做最强，其余不看）</div>'+removed+'</div>':'')
-    +'<div class="pre-foot">范围：<b>主线内（五条硬标准）</b> + <b>主板</b> + <b>连板≥2</b> + <b>早盘封板</b>；每条主线只选地位第一。①首次分歧回封；②昨日烂板后超预期高开加速。午后板、多次分歧、非主线票一律剔除。仅观察，不构成投资建议。</div>'
+    +'<div class="pre-foot">范围：<b>主线内（五条硬标准）</b> + <b>主板</b> + <b>连板≥2</b> + <b>早盘封板</b>；总龙优先级：<b>带动性 &gt; 认可度 &gt; 连板身位 &gt; 早盘封板</b>，最先涨停/封单最大/涨幅最高不算龙头。①首次分歧回封；②昨日烂板后超预期高开加速。孤板、午后板、多次分歧、非主线票一律剔除。仅观察，不构成投资建议。</div>'
     +'</div>';
   const btn=$('preRl');
   if(btn)btn.onclick=()=>{btn.textContent='刷新中…';loadPre(true);};
