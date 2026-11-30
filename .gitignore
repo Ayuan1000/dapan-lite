@@ -1,5 +1,7 @@
 # 依赖与本地调试产物（不要推到仓库）
 node_modules
-.build
+.build/*
+!.build/scope-cache.json
+!.build/amount-cache.json
 *.log
 .DS_Store

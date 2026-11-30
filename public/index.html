@@ -1573,7 +1573,9 @@ function renderDragon(box,r,rl){
     :mains.map((x,i)=>'<div class="dg-main'+(i?' sub':'')+'">'+(mains.length>1?'主线'+(i+1)+' ':'主线 ')
       +'<b>'+esc(x.name)+'</b>'
       +' · 梯队：'+x.top+'板高标 / '+(x.second||0)+'只二板 / '+x.first+'只首板'+(x.zhongjun?' / 有中军':'')
-      +' · 近3日涨停 '+(x.counts||[]).join('/')+' 只'+(x.resilient?' · 分歧可修复':'')
+      +' · 近3日涨停 '+(x.counts||[]).join('/')+' 只（连续'+(x.countStreak||0)+'天≥5）'
+      +' · 量能'+(x.amountUp?'放大':'未放大')+(x.resilient?' · 分歧可修复':'')
+      +' <span class="tg y">催化需人工确认</span>'
       +'</div>').join('');
 
   function priceOf(x){
@@ -1589,24 +1591,28 @@ function renderDragon(box,r,rl){
   const isBuyDay=isWd(bjDay)&&nmins>=570&&nmins<900;
   function card(x){
     const q=S.quotes[emToTx(x.code,x.m)]||{};
-    const lim=q.limit||0,price=q.price||0,pc=q.prev||0,op=q.open||0;
+    const lim=q.limit||0,price=q.price||0,prev=q.prev||0,op=q.open||0;
     const sealed=!!q.sealed||(lim>0&&price>=lim*0.995);
-    const hm=(S.rtNow?new Date(S.rtNow):new Date());
-    const mins=hm.getHours()*60+hm.getMinutes();
+    const gap=(op>0&&prev>0)?(op/prev-1):0;
     const noQuote=!q.price;
     let cls='wait',tag='行情确认中',act='';
-    if(x.type==='consistent'){
-      // 池②：今日一致、未分歧，只看不买，等未来首次分歧
-      cls='wait';tag='只看不买 · 等首次分歧';
-      act='今日一致锁筹，尚无首次分歧；等未来开板放量回封那一刻才出手，今日不买';
-    }else if(!isBuyDay){
-      // 池①：今日首次分歧回封，收盘后入池，明日等弱转强
-      cls='hot';tag='明日盯弱转强';
-      act='今日首次分歧回封 → 明日只等「超预期高开 + 早盘快速上板」；低开/磨到午后/冲高回落 → 不要买';
+    if(!isBuyDay){
+      if(x.type==='accel'){
+        cls='hot';tag='明日盯高开加速';
+        act='昨日烂板 → 明日只等「高开≥2% + 10:00前快速上板」；低开、高开不足2%、磨到午后 → 不要买';
+      }else{
+        cls='hot';tag='明日盯弱转强';
+        act='今日首次分歧回封 → 明日只等「超预期高开 + 早盘快速上板」；低开/磨到午后/冲高回落 → 不要买';
+      }
     }else if(noQuote){
-      tag='行情确认中';
+      tag='行情确认中';act='实时行情未到手，不给买点';
+    }else if(x.type==='accel'){
+      if(gap<0.02){cls='wait';tag='不要买 · 未超预期高开';act='昨日烂板后今日必须高开≥2%；低开或高开不足 → 放弃，不追';}
+      else if(nmins>600&&!sealed){cls='wait';tag='不要买 · 非快速上板';act='10:00 后仍未封板，不算强度确认加速 → 放弃';}
+      else if(!sealed){cls='hot';tag='等早盘回封';act='高开≥2%且 10:00 前快速上板，回封瞬间打板；炸板不回封 → 不要买';}
+      else{cls='on';tag='可打板买入';act='高开≥2% + 早盘快速上板已确认，回封瞬间打板；炸板不回封 → 不要买';}
     }else{
-      // 池①盘中：等回封确认
+      // 池①盘中：等首次分歧回封确认
       if(!sealed){cls='hot';tag='等回封确认';}
       else{cls='on';tag='回封成立 · 可打';}
       act='首次开板放量后回封瞬间打板；回落不再封、或跌破当日均价 → 不要买';
@@ -1614,6 +1620,7 @@ function renderDragon(box,r,rl){
     return '<div class="dg-card '+cls+'">'
       +'<div class="dg-h"><span class="bd">'+x.boards+'板</span><b>'+esc(x.name)+'</b><span class="cd">'+x.code+'</span>'
       +(x.main?'<span class="dg-topic">'+esc(x.main)+'</span>':'')
+      +(x.type==='accel'&&op>0&&prev>0?'<span class="tg y">高开 '+(gap*100).toFixed(1)+'%</span>':'')
       +'<span class="px">'+priceOf(x)+'</span><span class="st">'+tag+'</span></div>'
       +'<div class="dg-buy"><span>'+esc(x.title)+'</span> · '+(isBuyDay?esc(x.entry):'下一交易日确认')+'</div>'
       +'<div class="dg-why">'+esc(x.why)+'</div>'
@@ -1622,9 +1629,9 @@ function renderDragon(box,r,rl){
   }
   const p1=D.pool1||[],p2=D.pool2||[];
   const cards=(p1.length||p2.length)
-    ?(p1.length?'<div class="dg-pool-h">① 首次分歧转一致 · 等明日弱转强<small>今日回封瞬间为买点，收盘后入池盯明日</small></div>'+p1.map(card).join(''):'')
-      +(p2.length?'<div class="dg-pool-h p2">② 一致未分歧 · 等首次分歧<small>≥2板今日一致，只看不买</small></div>'+p2.map(card).join(''):'')
-    :'<div class="pool-empty">今日两池均无标的。龙空龙：没有符合的就空仓。</div>';
+    ?(p1.length?'<div class="dg-pool-h">① 首次分歧转一致 · 明日盯弱转强<small>本轮首次开板放量回封，回封瞬间为买点</small></div>'+p1.map(card).join(''):'')
+      +(p2.length?'<div class="dg-pool-h p2">② 强度确认加速 · 昨日烂板后高开快速上板<small>高开≥2% + 10:00前快速上板，回封瞬间为买点</small></div>'+p2.map(card).join(''):'')
+    :'<div class="pool-empty">今日两类池均无标的。龙空龙：没有符合的就空仓。</div>';
   const removed=(D.removed||[]).slice(0,8).map(x=>
     '<div class="pc-min"><span class="nm3">'+esc(x.name||x.code)+'</span>'
     +'<span class="mini-tag">× '+esc(x.why)+'</span></div>').join('');
@@ -1635,7 +1642,7 @@ function renderDragon(box,r,rl){
     +'<div class="pre-gate">'+gateTxt+(r.generatedAtBJ?'<span class="gen">'+r.generatedAtBJ+' 生成</span>':'')+rl+'</div>'
     +funnel+mainHtml+cards
     +(removed?'<div class="dg-cut"><div class="dh">淘汰（只做最强，其余不看）</div>'+removed+'</div>':'')
-    +'<div class="pre-foot">范围：<b>主线内</b> + <b>主板</b> + <b>连板≥2</b> + <b>早盘封板</b>。①首次分歧回封→明日弱转强；②一致未分歧→等首次分歧，今日只看不买。已分歧过的票一律剔除。仅观察，不构成投资建议。</div>'
+    +'<div class="pre-foot">范围：<b>主线内（五条硬标准）</b> + <b>主板</b> + <b>连板≥2</b> + <b>早盘封板</b>；每条主线只选地位第一。①首次分歧回封；②昨日烂板后超预期高开加速。午后板、多次分歧、非主线票一律剔除。仅观察，不构成投资建议。</div>'
     +'</div>';
   const btn=$('preRl');
   if(btn)btn.onclick=()=>{btn.textContent='刷新中…';loadPre(true);};
